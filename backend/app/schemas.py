@@ -30,6 +30,8 @@ class TranscriptionSummary(BaseModel):
     language: str | None = Field(default=None, description="Language Whisper used/detected.")
     duration_seconds: float | None = None
     created_at: datetime
+    # Bumped on every change. Clients use it to ignore live updates older than what they have.
+    updated_at: datetime
     completed_at: datetime | None = None
 
 

@@ -13,6 +13,7 @@ from app.errors import (
     TranscriptionNotFoundError,
     TranscriptNotReadyError,
 )
+from app.events import EventPublisher
 from app.formatting import TranscriptFormat, render
 from app.languages import resolve_language
 from app.models import Transcription, TranscriptionStatus
@@ -30,11 +31,17 @@ logger = logging.getLogger(__name__)
 
 class TranscriptionService:
     def __init__(
-        self, db: Database, storage: UploadStorage, queue: JobQueue, default_language: str
+        self,
+        db: Database,
+        storage: UploadStorage,
+        queue: JobQueue,
+        events: EventPublisher,
+        default_language: str,
     ) -> None:
         self._db = db
         self._storage = storage
         self._queue = queue
+        self._events = events
         self._default_language = default_language
 
     # ------------------------------------------------------------------ create
@@ -72,6 +79,8 @@ class TranscriptionService:
             self._discard(transcription_id, stored_name)
             raise
 
+        # The worker may already have started: its newer event wins on the client (updated_at).
+        self._events.publish_updated(summary)
         logger.info(
             "Transcription created",
             extra={
@@ -140,6 +149,7 @@ class TranscriptionService:
             session.delete(row)
         # After the commit: a leftover file is harmless, a row pointing at a missing file is not.
         self._storage.delete(stored_name)
+        self._events.publish_deleted(transcription_id)
         logger.info("Transcription deleted", extra={"transcription_id": transcription_id})
 
     # ----------------------------------------------------------------- helpers

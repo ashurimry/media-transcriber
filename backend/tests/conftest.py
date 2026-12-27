@@ -9,7 +9,7 @@ from app.database import Database
 from app.errors import QueueUnavailableError
 from app.main import create_app
 from app.models import Transcription, TranscriptionStatus
-from app.schemas import Segment
+from app.schemas import Segment, TranscriptionSummary
 
 
 class FakeQueue:
@@ -29,6 +29,25 @@ class FakeQueue:
             raise ConnectionError("redis down")
 
 
+class FakeEvents:
+    """Records live-update events instead of publishing them to Redis."""
+
+    def __init__(self) -> None:
+        self.updated: list[TranscriptionSummary] = []
+        self.deleted: list[str] = []
+
+    def publish_updated(self, transcription: TranscriptionSummary) -> None:
+        self.updated.append(transcription)
+
+    def publish_deleted(self, transcription_id: str) -> None:
+        self.deleted.append(transcription_id)
+
+
+class UnavailableEventSource:
+    async def subscribe(self):
+        raise QueueUnavailableError("Live updates are temporarily unavailable.")
+
+
 @pytest.fixture
 def settings(tmp_path: Path) -> Settings:
     return Settings(data_dir=tmp_path, max_upload_mb=1, _env_file=None)  # type: ignore[call-arg]
@@ -40,8 +59,18 @@ def fake_queue() -> FakeQueue:
 
 
 @pytest.fixture
-def client(settings: Settings, fake_queue: FakeQueue) -> Iterator[TestClient]:
-    with TestClient(create_app(settings, queue=fake_queue)) as test_client:
+def fake_events() -> FakeEvents:
+    return FakeEvents()
+
+
+@pytest.fixture
+def client(
+    settings: Settings, fake_queue: FakeQueue, fake_events: FakeEvents
+) -> Iterator[TestClient]:
+    app = create_app(
+        settings, queue=fake_queue, events=fake_events, event_source=UnavailableEventSource()
+    )
+    with TestClient(app) as test_client:
         yield test_client
 
 

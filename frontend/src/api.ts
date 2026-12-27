@@ -46,6 +46,9 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  /** Server-Sent Events stream of row changes. */
+  eventsUrl: `${BASE}/events`,
+
   list: (signal?: AbortSignal) =>
     request<TranscriptionList>("/transcriptions?limit=200", { signal }),
 

@@ -7,7 +7,9 @@ real nginx, API, Redis, worker, ffmpeg and Whisper. Each test cleans up the rows
 service." (generated with macOS ``say``, so there are no licensing concerns).
 """
 
+import json
 import os
+import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -151,3 +153,82 @@ def test_delete_removes_the_transcription(http, created):
     assert http.delete(f"/api/transcriptions/{job['id']}").status_code == 204
     assert http.get(f"/api/transcriptions/{job['id']}").status_code == 404
     assert job["id"] not in [t["id"] for t in http.get("/api/transcriptions").json()["items"]]
+
+
+# ------------------------------------------------------------------- live updates (SSE)
+
+
+class EventStream:
+    """Reads ``GET /api/events`` on a background thread and records every event."""
+
+    def __init__(self) -> None:
+        self.events: list[tuple[str, dict]] = []
+        self.opened = threading.Event()
+        self._response: httpx.Response | None = None
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+        assert self.opened.wait(15), "event stream did not open"
+
+    def _run(self) -> None:
+        try:
+            with (
+                httpx.Client(base_url=BASE_URL, timeout=httpx.Timeout(None)) as client,
+                client.stream("GET", "/api/events") as response,
+            ):
+                assert response.headers["content-type"].startswith("text/event-stream")
+                self._response = response
+                self.opened.set()
+                event = None
+                for line in response.iter_lines():
+                    if line.startswith("event:"):
+                        event = line.split(":", 1)[1].strip()
+                    elif line.startswith("data:") and event:
+                        self.events.append((event, json.loads(line.split(":", 1)[1])))
+                        event = None
+        except Exception:  # the test closes the connection to stop us; that raises here
+            pass
+
+    def close(self) -> None:
+        if self._response is not None:
+            self._response.close()
+
+    def wait_for(self, predicate, timeout: float = JOB_TIMEOUT_SECONDS) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if any(predicate(kind, data) for kind, data in list(self.events)):
+                return
+            time.sleep(0.2)
+        pytest.fail(f"expected event never arrived; saw {self.events[-5:]}")
+
+
+@pytest.fixture
+def event_stream() -> Iterator[EventStream]:
+    stream = EventStream()
+    stream.start()
+    yield stream
+    stream.close()
+
+
+def test_job_progress_is_pushed_live(created, event_stream):
+    job = created()
+
+    event_stream.wait_for(
+        lambda kind, d: kind == "updated" and d["id"] == job["id"] and d["status"] == "completed"
+    )
+
+    mine = [d for kind, d in event_stream.events if kind == "updated" and d["id"] == job["id"]]
+    assert {"processing", "completed"} <= {d["status"] for d in mine}
+    # Whatever order they arrived in, the newest event describes the final state.
+    newest = max(mine, key=lambda d: d["updated_at"])
+    assert (newest["status"], newest["progress"]) == ("completed", 100)
+
+
+def test_delete_is_pushed_live(http, created, event_stream):
+    job = created()
+    wait_until_finished(http, job["id"])
+
+    http.delete(f"/api/transcriptions/{job['id']}")
+
+    event_stream.wait_for(lambda kind, d: kind == "deleted" and d["id"] == job["id"], timeout=15)

@@ -66,23 +66,43 @@ Supported inputs: `mp3 wav m4a aac flac ogg opus wma aiff aif mp4 mov mkv webm a
 2. The worker claims the row (`queued → processing`), validates the media with `ffprobe`, decodes
    it to 16 kHz mono WAV with `ffmpeg`, runs Whisper and stores text + timestamped segments
    (`→ completed`, or `→ failed` with a reason).
-3. The UI polls `GET /api/transcriptions` **only while something is queued or processing**, and
-   not while the tab is hidden. The interval starts at 5 s and backs off (5, 8, 11, 17, 25, 30 s)
-   while nothing changes, then snaps back to 5 s on any status change or when you return to the
-   tab. Short files can go from *queued* to *completed* between two polls, so the *processing*
-   state is only visible for longer media.
+3. Every state change (and throttled progress) is published to Redis; the API relays those to
+   browsers over **Server-Sent Events** (`GET /api/events`), so the table and progress bar update
+   live. Polling remains as a fallback (see below).
 
 **The database is the source of truth; Redis only carries "please process row X".** If Redis
 loses a message, the row is still there and is recovered (see below).
 
-### Why polling (and not WebSocket / SSE)?
+### Live updates: SSE, with polling as the safety net
 
-The flow is one-way and slow (seconds to minutes). Polling is the simplest option that is also
-the most robust: it is stateless, survives page reloads and proxies, needs no connection
-management, and `GET /transcriptions` has to exist anyway as the source of truth. At this scale
-(single user, a handful of jobs) its cost is negligible. SSE would be the next step if push
-latency or request volume mattered: the worker would publish to Redis pub/sub and the API would
-fan out an event stream, with polling kept as the fallback.
+```
+worker / API ──publish──► Redis pub/sub ──► GET /api/events ──SSE──► browser (EventSource)
+```
+
+**Why SSE and not WebSocket?** Traffic is one-way (server → browser); uploads and deletes are
+ordinary requests. SSE is plain HTTP, reconnects automatically, and passes through proxies
+without an upgrade handshake. WebSocket's two-way channel would be paid for and never used.
+
+How it stays correct:
+
+* **Events are hints; the database is the truth.** Redis pub/sub does not replay, so the UI
+  re-fetches the full list on every (re)connect, and merges it with live events by each row's
+  `updated_at`, so a stale event (e.g. the API's "queued" arriving after the worker's
+  "processing") can never overwrite newer state.
+* **Polling is the fallback.** If the stream is down the UI polls (5 s, backing off to 30 s;
+  paused in a hidden tab). Even while the stream is up it polls at the slowest rate, so a stream
+  that silently stalls cannot leave the page stale. `EventSource` does not retry after an HTTP
+  error (e.g. 503 while Redis is down), so the UI reconnects itself with backoff.
+* **Heartbeat** comment every 15 s keeps idle connections alive through proxies.
+* **Cleanup:** each browser holds one Redis subscription, released on disconnect (the cleanup is
+  shielded from task cancellation: otherwise Starlette's cancel-on-disconnect would interrupt it).
+* **nginx** must not buffer the stream: `proxy_buffering off` and a long `proxy_read_timeout`
+  for `/api/events` (see `frontend/nginx.conf`), plus an `X-Accel-Buffering: no` header from the API.
+
+Limits: events are broadcast to every connected client (fine for a single user; with auth they
+would need scoping per user). `EventSource` cannot send custom headers, so token auth would need
+cookies or a fetch-based stream. Browsers cap HTTP/1.1 connections per origin (~6), which many
+open tabs could exhaust.
 
 ### Failure handling
 
@@ -119,6 +139,7 @@ fan out an event stream, with polling kept as the fallback.
 | `GET` | `/api/transcriptions/{id}` | includes `text` and `segments` when completed |
 | `GET` | `/api/transcriptions/{id}/download?format=txt\|srt` | `409` until completed. `srt` is timestamped subtitles. |
 | `DELETE` | `/api/transcriptions/{id}` | `409` while processing |
+| `GET` | `/api/events` | live updates (Server-Sent Events): `updated` / `deleted`, `: heartbeat` every 15 s |
 | `GET` | `/api/health`, `/api/health/ready` | probes |
 
 ```bash
@@ -152,7 +173,7 @@ The worker downloads the model from Hugging Face on first use when run outside D
 
 ```bash
 cd backend
-pytest                       # 66 unit/API tests; no Redis, ffmpeg or model needed
+pytest                       # 83 unit/API tests; no Redis, ffmpeg or model needed
 ruff check . && ruff format --check .
 
 # Real RQ + real Redis (retries, scheduler, reconciliation); opt-in:
@@ -169,7 +190,8 @@ npm test && npm run typecheck && npm run build
 Unit tests replace Redis, ffmpeg and Whisper with fakes, so they run anywhere. The integration
 tests use a real Redis with fake ffmpeg/Whisper. The e2e tests use nothing fake: they upload a
 3-second spoken fixture (`backend/tests/e2e/fixtures/hello.wav`, synthetic speech) and assert on
-the transcript, the downloads, the failure path for non-media files, and deletion.
+the transcript, the downloads, the failure path for non-media files, deletion, and that progress/delete events are
+pushed live through nginx (which would time out if the proxy buffered the stream).
 
 ### CI
 
@@ -206,9 +228,7 @@ Deliberate trade-offs made for the time budget, in rough order of importance:
 * **Table is not paginated in the UI** (it loads the 200 newest); the API supports `limit/offset`.
 * **28 languages offered** (a curated subset of Whisper's ~99) to keep the dropdown usable. The
   model size matters a lot: `small` is fine for major languages, weak for rare ones.
-* **Progress is polled, not pushed.** The worker writes progress to the database at most once a
-  second and the UI picks it up on its next poll (5 s, backing off), so the bar moves in steps.
-  Server-Sent Events would make it smooth (see the polling section).
+* **Progress is throttled** to one database write per second, so the bar moves in ~1 s steps.
 * **No speaker diarisation, no live/streaming transcription.**
 * **No end-to-end browser tests.**
 

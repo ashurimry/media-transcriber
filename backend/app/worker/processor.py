@@ -24,9 +24,11 @@ from sqlalchemy import update
 
 from app.database import Database
 from app.errors import InvalidMediaError
+from app.events import EventPublisher
 from app.languages import to_whisper_language
 from app.logging_config import log_context
 from app.models import Transcription, TranscriptionStatus, utcnow
+from app.schemas import TranscriptionSummary
 from app.services.storage import UploadStorage
 from app.worker.media import MediaTools
 from app.worker.transcriber import Transcriber, TranscriptionResult
@@ -84,6 +86,7 @@ class TranscriptionProcessor:
         storage: UploadStorage,
         media: MediaTools,
         transcriber: Transcriber,
+        events: EventPublisher,
         tmp_dir: Path,
         max_duration_seconds: int,
     ) -> None:
@@ -91,6 +94,7 @@ class TranscriptionProcessor:
         self._storage = storage
         self._media = media
         self._transcriber = transcriber
+        self._events = events
         self._tmp_dir = tmp_dir
         self._max_duration = max_duration_seconds
         self._tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -103,6 +107,7 @@ class TranscriptionProcessor:
                 logger.warning("Skipping job: transcription missing or not in 'queued' state")
                 return
 
+            self._publish(claim.id)  # queued -> processing
             with log_context(attempt=claim.attempt):
                 logger.info("Processing started")
                 started = time.perf_counter()
@@ -229,9 +234,23 @@ class TranscriptionProcessor:
                 )
                 .values(progress=percent)
             )
+        self._publish(transcription_id)
 
     def _update(self, transcription_id: str, **values: object) -> None:
         with self._db.session() as session:
             session.execute(
                 update(Transcription).where(Transcription.id == transcription_id).values(**values)
             )
+        self._publish(transcription_id)
+
+    def _publish(self, transcription_id: str) -> None:
+        """Tell connected browsers the row changed. Best effort: never fails the job."""
+        try:
+            with self._db.session() as session:
+                row = session.get(Transcription, transcription_id)
+                if row is None:
+                    return
+                summary = TranscriptionSummary.model_validate(row)
+            self._events.publish_updated(summary)
+        except Exception:
+            logger.warning("Could not publish live update", exc_info=True)

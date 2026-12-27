@@ -14,6 +14,7 @@ from app.api.routes import router
 from app.config import Settings, get_settings
 from app.database import Database
 from app.errors import AppError
+from app.events import EventPublisher, EventSource, RedisEventPublisher, RedisEventSource
 from app.logging_config import configure_logging
 from app.services.job_queue import JobQueue, RqJobQueue
 from app.services.storage import UploadStorage
@@ -25,8 +26,13 @@ logger = logging.getLogger(__name__)
 _MULTIPART_OVERHEAD_BYTES = 1024 * 1024
 
 
-def create_app(settings: Settings | None = None, queue: JobQueue | None = None) -> FastAPI:
-    """Build the app. ``settings`` and ``queue`` can be injected (used by the tests)."""
+def create_app(
+    settings: Settings | None = None,
+    queue: JobQueue | None = None,
+    events: EventPublisher | None = None,
+    event_source: EventSource | None = None,
+) -> FastAPI:
+    """Build the app. Everything that talks to Redis can be injected (used by the tests)."""
     settings = settings or get_settings()
     configure_logging(settings.log_level, settings.log_json)
 
@@ -41,8 +47,13 @@ def create_app(settings: Settings | None = None, queue: JobQueue | None = None) 
         app.state.db = db
         app.state.queue = job_queue
         app.state.default_language = settings.whisper_language.strip().lower() or "auto"
+        app.state.event_source = event_source or RedisEventSource(settings.redis_url)
         app.state.service = TranscriptionService(
-            db, storage, job_queue, default_language=app.state.default_language
+            db,
+            storage,
+            job_queue,
+            events or RedisEventPublisher(settings.redis_url),
+            default_language=app.state.default_language,
         )
         logger.info(
             "API started",

@@ -7,6 +7,7 @@ from rq import SimpleWorker
 
 from app.config import get_settings
 from app.database import Database
+from app.events import RedisEventPublisher
 from app.logging_config import configure_logging
 from app.services.job_queue import RqJobQueue
 from app.services.storage import UploadStorage
@@ -37,6 +38,7 @@ def main() -> None:
             cpu_threads=settings.whisper_cpu_threads,
             model_dir=settings.whisper_model_dir,
         ),
+        events=RedisEventPublisher(settings.redis_url),
         tmp_dir=settings.tmp_dir,
         max_duration_seconds=settings.max_media_duration_seconds,
     )

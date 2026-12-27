@@ -81,13 +81,14 @@ def storage(settings: Settings) -> UploadStorage:
 
 @pytest.fixture
 def processor(
-    db: Database, storage, media, transcriber, settings: Settings
+    db: Database, storage, media, transcriber, fake_events, settings: Settings
 ) -> TranscriptionProcessor:
     return TranscriptionProcessor(
         db=db,
         storage=storage,
         media=media,
         transcriber=transcriber,
+        events=fake_events,
         tmp_dir=settings.tmp_dir,
         max_duration_seconds=60,
     )
@@ -324,3 +325,53 @@ class TestProgressWriter:
 
         writer = ProgressWriter(broken, 0, clock=lambda: 0.0)
         writer(10)  # must not raise: progress is cosmetic
+
+
+# ------------------------------------------------------------------- live updates
+
+
+def published(events) -> list[tuple[str, int | None]]:
+    return [(e.status.value, e.progress) for e in events.updated]
+
+
+def test_every_state_change_is_published_in_order(processor, queued_row, fake_events):
+    processor.process(queued_row, retries_left=3)
+
+    # claim -> progress reported by the (fake) transcriber -> completed
+    assert published(fake_events) == [("processing", 0), ("processing", 50), ("completed", 100)]
+
+
+def test_published_events_are_never_older_than_the_previous_one(processor, queued_row, fake_events):
+    processor.process(queued_row, retries_left=3)
+
+    stamps = [e.updated_at for e in fake_events.updated]
+    assert stamps == sorted(stamps), "clients drop events older than what they already have"
+
+
+def test_permanent_failure_is_published(processor, queued_row, media, fake_events):
+    media.probe_error = InvalidMediaError("bad")
+
+    processor.process(queued_row, retries_left=3)
+
+    assert published(fake_events)[-1] == ("failed", None)
+    assert fake_events.updated[-1].error_message == "bad"
+
+
+def test_release_for_retry_is_published_as_queued(processor, queued_row, transcriber, fake_events):
+    transcriber.error = RuntimeError("flaky")
+
+    with pytest.raises(RuntimeError):
+        processor.process(queued_row, retries_left=2)
+
+    assert published(fake_events)[-1] == ("queued", None)
+
+
+def test_a_broken_event_publisher_never_fails_the_job(processor, db, queued_row, fake_events):
+    def explode(_):
+        raise RuntimeError("redis down")
+
+    fake_events.publish_updated = explode
+
+    processor.process(queued_row, retries_left=3)
+
+    assert load(db).status is TranscriptionStatus.COMPLETED

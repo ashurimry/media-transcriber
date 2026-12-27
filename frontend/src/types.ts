@@ -16,6 +16,8 @@ export interface Transcription {
   language: string | null;
   duration_seconds: number | null;
   created_at: string;
+  /** Bumped on every change; used to ignore live updates older than what we already have. */
+  updated_at: string;
   completed_at: string | null;
 }
 

@@ -26,6 +26,7 @@ from app.services.storage import UploadStorage
 from app.worker import tasks
 from app.worker.processor import TranscriptionProcessor
 from app.worker.reconcile import reconcile
+from tests.conftest import FakeEvents
 from tests.test_processor import FakeMedia, FakeTranscriber
 
 REDIS_URL = os.environ.get("TEST_REDIS_URL")
@@ -68,6 +69,7 @@ def wired(rq_settings: Settings, db: Database, transcriber: FakeTranscriber) -> 
             storage=storage,
             media=FakeMedia(),
             transcriber=transcriber,
+            events=FakeEvents(),
             tmp_dir=rq_settings.tmp_dir,
             max_duration_seconds=60,
         )

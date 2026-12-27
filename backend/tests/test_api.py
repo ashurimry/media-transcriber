@@ -252,3 +252,35 @@ class TestLanguage:
 
 def test_new_upload_has_no_progress_yet(client):
     assert upload(client).json()["progress"] is None
+
+
+class TestLiveUpdates:
+    def test_create_publishes_a_queued_event(self, client, fake_events):
+        created = upload(client).json()
+
+        assert [(e.id, e.status.value) for e in fake_events.updated] == [(created["id"], "queued")]
+
+    def test_failed_create_publishes_nothing(self, client, fake_queue, fake_events):
+        fake_queue.available = False
+
+        upload(client)
+
+        assert fake_events.updated == []
+
+    def test_delete_publishes_a_deleted_event(self, client, fake_events):
+        created = upload(client).json()
+
+        client.delete(f"/api/transcriptions/{created['id']}")
+
+        assert fake_events.deleted == [created["id"]]
+
+    def test_event_stream_is_a_clean_503_when_redis_is_unavailable(self, client):
+        response = client.get("/api/events")
+
+        assert response.status_code == 503
+        assert response.json()["error"]["code"] == "queue_unavailable"
+
+    def test_summaries_carry_updated_at_for_stale_event_detection(self, client):
+        created = upload(client).json()
+
+        assert created["updated_at"] >= created["created_at"]

@@ -1,12 +1,15 @@
 """HTTP endpoints."""
 
 import logging
+import time
 from typing import Annotated
 from urllib.parse import quote
 
+import anyio
 from fastapi import APIRouter, Depends, File, Form, Query, Request, Response, UploadFile, status
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
+from app.events import stream_events
 from app.formatting import TranscriptFormat
 from app.languages import AUTO, LANGUAGES
 from app.schemas import (
@@ -109,6 +112,47 @@ def download_transcription(
 def delete_transcription(transcription_id: str, service: ServiceDep) -> Response:
     service.delete(transcription_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get(
+    "/events",
+    summary="Live updates (Server-Sent Events)",
+    description=(
+        "A long-lived `text/event-stream` response. Events: `updated` (data = the transcription "
+        'summary, including `progress`) and `deleted` (data = `{"id": ...}`). Lines starting '
+        "with `:` are heartbeats. Events are a hint only: fetch `GET /api/transcriptions` after "
+        "connecting, because anything published while you were disconnected is not replayed."
+    ),
+    response_class=StreamingResponse,
+    responses={200: {"content": {"text/event-stream": {}}}, 503: _ERRORS},
+)
+async def events(request: Request) -> StreamingResponse:
+    # Subscribe *before* responding so a failure is a clean 503 and no event can slip between
+    # the browser seeing the connection open and the subscription being active.
+    subscription = await request.app.state.event_source.subscribe()
+
+    async def body():
+        opened = time.monotonic()
+        logger.info("Event stream opened")
+        try:
+            async for frame in stream_events(subscription, request.is_disconnected):
+                yield frame
+        finally:
+            # On disconnect Starlette *cancels* this task, and anyio cancellation is
+            # level-triggered: without the shield, the first await below would be interrupted
+            # and the Redis subscription would only be released by garbage collection.
+            with anyio.CancelScope(shield=True):
+                await subscription.aclose()
+            logger.info(
+                "Event stream closed", extra={"seconds": round(time.monotonic() - opened, 1)}
+            )
+
+    return StreamingResponse(
+        body(),
+        media_type="text/event-stream",
+        # no-transform + X-Accel-Buffering stop proxies (nginx) from buffering the stream.
+        headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
+    )
 
 
 @router.get("/health", summary="Liveness probe")
