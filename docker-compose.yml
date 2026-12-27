@@ -1,0 +1,74 @@
+name: media-transcriber
+
+# Shared settings for the two backend services.
+x-backend-env: &backend-env
+  REDIS_URL: redis://redis:6379/0
+  DATA_DIR: /data
+  MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-500}
+  MAX_MEDIA_DURATION_SECONDS: ${MAX_MEDIA_DURATION_SECONDS:-10800}
+  JOB_TIMEOUT_SECONDS: ${JOB_TIMEOUT_SECONDS:-3600}
+  JOB_MAX_RETRIES: ${JOB_MAX_RETRIES:-3}
+  # Default language for uploads that do not pick one (the API reads it; the UI preselects it).
+  WHISPER_LANGUAGE: ${WHISPER_LANGUAGE:-en}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  LOG_JSON: ${LOG_JSON:-false}
+
+services:
+  redis:
+    image: redis:7-alpine
+    # AOF persistence so queued jobs survive a Redis restart.
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  api:
+    build:
+      context: ./backend
+      target: api
+    environment:
+      <<: *backend-env
+    volumes:
+      # Named volume (not a bind mount): SQLite in WAL mode needs a real Linux filesystem.
+      - app-data:/data
+    depends_on:
+      redis:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: ./backend
+      target: worker
+      args:
+        WHISPER_MODEL: ${WHISPER_MODEL:-small}
+    environment:
+      <<: *backend-env
+    volumes:
+      - app-data:/data
+    depends_on:
+      redis:
+        condition: service_healthy
+    # Single worker by design: Whisper already uses all CPU cores for one job.
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+  frontend:
+    build:
+      context: ./frontend
+    depends_on:
+      - api
+    ports:
+      - "8080:80"
+    restart: unless-stopped
+
+volumes:
+  app-data:
+  redis-data:
