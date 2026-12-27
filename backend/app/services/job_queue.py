@@ -14,7 +14,8 @@ logger = logging.getLogger(__name__)
 
 # Dotted path (not an import) so the API never loads the worker's heavy dependencies.
 TRANSCRIBE_TASK = "app.worker.tasks.transcribe_job"
-# Delay before retry 1, 2, 3 ... RQ reuses the last value if there are more retries than entries.
+# Delay before retry 1, 2, 3 ... (seconds). RQ picks entry max(len - retries_left, 0), so with
+# more retries than entries the *first* delay is reused for the early retries, not the last.
 RETRY_INTERVALS_SECONDS = [10, 30, 60]
 # Keep finished/failed RQ bookkeeping briefly; the database is the source of truth.
 _RESULT_TTL_SECONDS = 60 * 60
