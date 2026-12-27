@@ -1,8 +1,10 @@
+import os
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import delete
 
 from app.config import Settings
 from app.database import Database
@@ -48,9 +50,28 @@ class UnavailableEventSource:
         raise QueueUnavailableError("Live updates are temporarily unavailable.")
 
 
+# Run the whole suite against another database (e.g. Postgres) by setting TEST_DATABASE_URL.
+# Unset -> each test gets its own throwaway SQLite file.
+TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
+
+
 @pytest.fixture
 def settings(tmp_path: Path) -> Settings:
-    return Settings(data_dir=tmp_path, max_upload_mb=1, _env_file=None)  # type: ignore[call-arg]
+    return Settings(  # type: ignore[call-arg]
+        data_dir=tmp_path, database_url=TEST_DATABASE_URL, max_upload_mb=1, _env_file=None
+    )
+
+
+@pytest.fixture(autouse=True)
+def _clean_external_database() -> Iterator[None]:
+    """A shared database (unlike per-test SQLite files) keeps rows between tests: empty it."""
+    if TEST_DATABASE_URL:
+        database = Database(TEST_DATABASE_URL)
+        database.create_all()
+        with database.session() as session:
+            session.execute(delete(Transcription))
+        database.dispose()
+    yield
 
 
 @pytest.fixture

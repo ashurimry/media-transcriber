@@ -9,7 +9,7 @@ const ALLOWED_EXTENSIONS = [
   ".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".wma", ".aiff", ".aif",
   ".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v",
 ]; // prettier-ignore
-const MAX_UPLOAD_BYTES = 500 * 1024 * 1024;
+const MAX_UPLOAD_BYTES = 250 * 1024 * 1024;
 
 function validate(file: File): string | null {
   const name = file.name.toLowerCase();

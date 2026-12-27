@@ -375,3 +375,98 @@ def test_a_broken_event_publisher_never_fails_the_job(processor, db, queued_row,
     processor.process(queued_row, retries_left=3)
 
     assert load(db).status is TranscriptionStatus.COMPLETED
+
+
+def test_concurrent_deliveries_of_one_job_run_it_exactly_once(
+    processor, db, queued_row, transcriber
+):
+    """The queued -> processing claim is one atomic UPDATE: of N simultaneous workers, one wins."""
+    import threading
+
+    barrier = threading.Barrier(8)
+    errors: list[BaseException] = []
+
+    def deliver() -> None:
+        try:
+            barrier.wait()
+            processor.process(queued_row, retries_left=3)
+        except BaseException as exc:  # noqa: BLE001 - surface anything from the thread
+            errors.append(exc)
+
+    threads = [threading.Thread(target=deliver) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
+    assert transcriber.calls == 1
+    row = load(db)
+    assert (row.status, row.attempts) == (TranscriptionStatus.COMPLETED, 1)
+
+
+def test_a_machine_problem_in_ffmpeg_is_retried_not_failed_permanently(
+    processor, db, queued_row, media
+):
+    from app.worker.media import MediaToolError
+
+    media.extract_error = MediaToolError("ffmpeg failed: No space left on device")
+
+    with pytest.raises(MediaToolError):
+        processor.process(queued_row, retries_left=2)
+
+    row = load(db)
+    assert row.status is TranscriptionStatus.QUEUED, "must not be marked failed: the file is fine"
+    assert "retried" in row.error_message
+
+
+# ------------------------------------------------------- the original upload's lifetime
+
+
+def stored_file(storage) -> Path:
+    return storage.path_for(f"{TRANSCRIPT_ID}.mp3")
+
+
+def test_the_original_upload_is_removed_once_the_transcript_is_saved(
+    processor, db, queued_row, storage
+):
+    assert stored_file(storage).exists()
+
+    processor.process(queued_row, retries_left=3)
+
+    assert load(db).status is TranscriptionStatus.COMPLETED
+    assert not stored_file(storage).exists()
+
+
+def test_the_original_is_kept_when_the_job_fails_permanently(processor, queued_row, media, storage):
+    media.probe_error = InvalidMediaError("bad")
+
+    processor.process(queued_row, retries_left=3)
+
+    assert stored_file(storage).exists(), "kept for inspection"
+
+
+def test_the_original_is_kept_for_the_retry_after_a_transient_error(
+    processor, queued_row, transcriber, storage
+):
+    transcriber.error = RuntimeError("flaky")
+    with pytest.raises(RuntimeError):
+        processor.process(queued_row, retries_left=2)
+    assert stored_file(storage).exists(), "the retry needs it"
+
+    transcriber.error = None
+    processor.process(queued_row, retries_left=1)  # the retry succeeds ...
+
+    assert not stored_file(storage).exists()  # ... and only now is it removed
+
+
+def test_a_redelivered_job_after_completion_never_needs_the_removed_file(
+    processor, db, queued_row, transcriber, storage
+):
+    processor.process(queued_row, retries_left=3)
+    assert not stored_file(storage).exists()
+
+    processor.process(queued_row, retries_left=3)  # duplicate delivery: must be a harmless no-op
+
+    assert transcriber.calls == 1
+    assert load(db).status is TranscriptionStatus.COMPLETED

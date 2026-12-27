@@ -8,6 +8,7 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api.middleware import REQUEST_ID_HEADER, MaxBodySizeMiddleware, RequestContextMiddleware
 from app.api.routes import router
@@ -21,6 +22,12 @@ from app.services.storage import UploadStorage
 from app.services.transcription_service import TranscriptionService
 
 logger = logging.getLogger(__name__)
+
+_HTTP_ERROR_CODES = {
+    400: "bad_request",
+    404: "not_found",
+    405: "method_not_allowed",
+}
 
 # Allow for multipart framing overhead on top of the file itself.
 _MULTIPART_OVERHEAD_BYTES = 1024 * 1024
@@ -123,6 +130,32 @@ def _register_exception_handlers(app: FastAPI) -> None:
         ]
         logger.warning("Request validation failed", extra={"details": details})
         return _error_response(request, 422, "validation_error", "Invalid request.", details)
+
+    @app.exception_handler(StarletteHTTPException)
+    async def handle_http_exception(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+        """Framework-raised errors (unknown route, wrong method, unreadable body).
+
+        Without this they would use Starlette's own ``{"detail": ...}`` shape, breaking the
+        contract that every error is ``{"error": {"code", "message", "request_id"}}``.
+        """
+        logger.warning(
+            "HTTP error %s: %s", exc.status_code, exc.detail, extra={"status_code": exc.status_code}
+        )
+        if exc.status_code == 400:
+            # FastAPI raises this when the multipart body cannot be parsed. The usual causes are
+            # an interrupted upload or the server running out of disk space while spooling it.
+            message = (
+                "The request body could not be read. If you were uploading a file, the upload "
+                "may have been interrupted, or the server may be out of disk space."
+            )
+        else:
+            message = str(exc.detail)
+        response = _error_response(
+            request, exc.status_code, _HTTP_ERROR_CODES.get(exc.status_code, "http_error"), message
+        )
+        if exc.headers:  # e.g. "Allow" on a 405
+            response.headers.update(exc.headers)
+        return response
 
     @app.exception_handler(Exception)
     async def handle_unexpected_error(request: Request, exc: Exception) -> JSONResponse:

@@ -130,6 +130,7 @@ class TranscriptionProcessor:
                     raise  # RQ records the failure and schedules the retry
 
                 self._finish_completed(claim.id, result)
+                self._remove_original(claim)
                 logger.info(
                     "Processing finished",
                     extra={"seconds": round(time.perf_counter() - started, 1)},
@@ -161,6 +162,17 @@ class TranscriptionProcessor:
                 ProgressWriter(lambda percent: self._set_progress(claim.id, percent)),
             )
 
+    def _remove_original(self, claim: _Claim) -> None:
+        """Free the disk once the transcript is safely saved.
+
+        Everything the product offers afterwards (view, .txt, .srt) comes from the database, so
+        the upload is dead weight and the biggest thing on disk. Only done on success: a retry
+        needs the file, and failed uploads are kept for inspection. ``storage.delete`` is best
+        effort (logs and carries on), because a leftover file must never fail a finished job.
+        """
+        self._storage.delete(claim.stored_name)
+        logger.info("Original upload removed")
+
     # ---------------------------------------------------------- state changes
 
     def _claim(self, transcription_id: str) -> _Claim | None:
@@ -175,7 +187,6 @@ class TranscriptionProcessor:
                 .values(
                     status=TranscriptionStatus.PROCESSING,
                     attempts=Transcription.attempts + 1,
-                    started_at=utcnow(),
                     error_message=None,
                     progress=0,
                 )

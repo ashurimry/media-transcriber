@@ -28,8 +28,8 @@ class Settings(BaseSettings):
     )
 
     # --- Upload limits -----------------------------------------------------------------------
-    max_upload_mb: int = Field(default=500, gt=0)
-    max_media_duration_seconds: int = Field(default=3 * 3600, gt=0)
+    max_upload_mb: int = Field(default=250, gt=0)
+    max_media_duration_seconds: int = Field(default=3600, gt=0)
 
     # --- Transcription -----------------------------------------------------------------------
     whisper_model: str = Field(

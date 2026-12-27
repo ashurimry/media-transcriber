@@ -8,7 +8,7 @@ upload, and lets you view or download the transcript (`.txt` / `.srt`).
   [faster-whisper](https://github.com/SYSTRAN/faster-whisper). Weights come from Hugging Face
   ([`Systran/faster-whisper-small`](https://huggingface.co/Systran/faster-whisper-small) by
   default; any faster-whisper model works).
-* **Backend:** Python 3.12, FastAPI, SQLAlchemy (SQLite), RQ (Redis queue).
+* **Backend:** Python 3.12, FastAPI, SQLAlchemy on **Postgres 16** (SQLite also works for local dev and tests), RQ (Redis queue).
 * **Frontend:** React + TypeScript (Vite), served by nginx.
 * **CPU only.** There is no GPU support in this project (see [Assumptions](#assumptions-and-shortcuts)).
 * **Single user, no authentication** (see [Assumptions](#assumptions-and-shortcuts)).
@@ -41,8 +41,13 @@ Copy `.env.example` to `.env` to override. The most useful settings:
 |---|---|---|
 | `WHISPER_MODEL` | `small` | Model size (`tiny`, `base`, `small`, `medium`, `large-v3`). **Build-time:** rebuild the worker after changing it (`docker compose build worker`). Bigger is more accurate and slower on CPU. |
 | `WHISPER_LANGUAGE` | `en` | **Default** language, preselected in the upload dialog. Each upload can choose its own (28 common languages, or *Auto-detect*). Picking the language is more accurate than auto-detect, but a wrong choice is not an error: Whisper decodes into the chosen language regardless, so the transcript can be a garbled mistranslation (the UI warns about this). Accuracy is best for English and drops for low-resource languages, especially with small models. |
-| `MAX_UPLOAD_MB` | `500` | Upload size limit. |
-| `MAX_MEDIA_DURATION_SECONDS` | `10800` | Longer media is rejected by the worker. |
+| `WHISPER_CPU_THREADS` | `0` | CPU threads Whisper may use (`0` = all cores). Lower it to keep your machine responsive. |
+| `WHISPER_COMPUTE_TYPE` | `int8` | Quantisation: `int8` is fastest/smallest on CPU, `float32` is the most accurate and slowest. |
+| `FFMPEG_TIMEOUT_SECONDS` | `600` | Time limit for a single ffprobe/ffmpeg call; exceeding it is treated as a transient failure and retried. Raise for very long media. |
+| `MAX_UPLOAD_MB` | `250` | Upload size limit in MiB. **Also change `client_max_body_size` in `frontend/nginx.conf` and `MAX_UPLOAD_BYTES` in `frontend/src/components/UploadDialog.tsx` if you raise it** (the limit is repeated in those three places). |
+| `MAX_MEDIA_DURATION_SECONDS` | `3600` | Longer media is rejected by the worker (after probing, so the check does not depend on file size). Memory use grows with duration: budget roughly 1 GB per hour of audio on top of the model. |
+| `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | `transcriber` | Credentials for the bundled Postgres. It is **not published on a host port** (only the API and worker can reach it), so the defaults are fine locally; change the password for anything shared. The data volume keeps the password it was first created with, so after changing it run `docker compose down -v`. |
+| `UI_PORT` / `API_PORT` | `8080` / `8000` | Host ports, in case something else already uses them. |
 | `JOB_MAX_RETRIES` | `3` | Retries after the first attempt, for transient errors only. |
 | `JOB_TIMEOUT_SECONDS` | `3600` | Per-attempt time limit. |
 | `LOG_LEVEL` / `LOG_JSON` | `INFO` / `false` | `LOG_JSON=true` emits one JSON object per line. |
@@ -56,8 +61,8 @@ Supported inputs: `mp3 wav m4a aac flac ogg opus wma aiff aif mp4 mov mkv webm a
  Browser ──► nginx (:8080) ──/api──► FastAPI (:8000) ──enqueue job id──► Redis
                                         │  ▲                                │
                                         ▼  │                                ▼
-                                SQLite + uploads  ◄──────────────────  RQ worker
-                                (shared volume)                  ffmpeg → faster-whisper
+                               Postgres + uploads ◄──────────────────  RQ worker
+                          (uploads: shared volume)               ffmpeg → faster-whisper
 ```
 
 1. `POST /api/transcriptions` streams the file to disk, inserts a row (`queued`), enqueues the
@@ -114,6 +119,9 @@ open tabs could exhaust.
 | Redis restarted / lost data | Redis runs with AOF persistence. On boot the worker re-enqueues any `queued` row that has no live job. |
 | Redis down at upload time | `503`; the uploaded file and row are removed, so nothing is left half-created. |
 | Duplicate delivery | Harmless: the `queued → processing` claim is an atomic conditional `UPDATE`; only one run wins. |
+| Disk full during an upload | The framework fails while spooling the body; the API answers `400` (`bad_request`) with a message naming an interrupted upload or a full disk. No partial file is left, and the API keeps working. |
+| Disk full or out of memory during transcription | ffmpeg fails for a reason that is not the file's fault, so it is classified as transient: the job is retried with backoff and is never marked "not a valid audio/video file". |
+| Job completes | The worker removes the uploaded original right after saving the transcript (best effort: a failed delete is logged and never fails the job). Failed jobs keep theirs. |
 | Oversized upload | Rejected from `Content-Length` before the body is read (`413`), and again while streaming to disk. Partial files are deleted. |
 
 ### Debugging
@@ -169,12 +177,20 @@ cd frontend && npm install && npm run dev                # UI on :5173
 
 The worker downloads the model from Hugging Face on first use when run outside Docker.
 
+Outside Docker the database defaults to a SQLite file in `backend/data/`, which needs no setup. To
+use Postgres instead, set `DATABASE_URL=postgresql+psycopg://user:password@host:5432/dbname` for
+both the API and the worker.
+
 ## Tests
 
 ```bash
 cd backend
-pytest                       # 83 unit/API tests; no Redis, ffmpeg or model needed
+pytest                       # unit/API tests on a throwaway SQLite file; no Redis, ffmpeg or model needed
 ruff check . && ruff format --check .
+
+# The same suite against Postgres (it truncates the `transcriptions` table between tests):
+docker run -d --name pg-test -e POSTGRES_USER=test -e POSTGRES_PASSWORD=test -e POSTGRES_DB=test -p 55432:5432 postgres:16-alpine
+TEST_DATABASE_URL=postgresql+psycopg://test:test@localhost:55432/test pytest
 
 # Real RQ + real Redis (retries, scheduler, reconciliation); opt-in:
 TEST_REDIS_URL=redis://localhost:6379/15 pytest tests/integration
@@ -187,7 +203,9 @@ cd ../frontend
 npm test && npm run typecheck && npm run build
 ```
 
-Unit tests replace Redis, ffmpeg and Whisper with fakes, so they run anywhere. The integration
+Unit tests replace Redis, ffmpeg and Whisper with fakes, so they run anywhere. Setting
+`TEST_DATABASE_URL` runs the *same* tests on Postgres, including a concurrent-startup test and
+a concurrent-delivery test (eight workers racing for one job: exactly one wins). The integration
 tests use a real Redis with fake ffmpeg/Whisper. The e2e tests use nothing fake: they upload a
 3-second spoken fixture (`backend/tests/e2e/fixtures/hello.wav`, synthetic speech) and assert on
 the transcript, the downloads, the failure path for non-media files, deletion, and that progress/delete events are
@@ -197,7 +215,8 @@ pushed live through nginx (which would time out if the proxy buffered the stream
 
 `.github/workflows/ci.yml` runs on every push and PR: backend (lint, unit tests, and the
 real-Redis integration tests), frontend (typecheck, tests, build), then an e2e job that builds
-the compose stack with the `tiny` model (for speed) and runs `tests/e2e`.
+the compose stack with the `tiny` model (for speed) and runs `tests/e2e`. The backend job runs the unit suite twice,
+once on SQLite and once on a Postgres service container.
 
 ## Assumptions and shortcuts
 
@@ -213,18 +232,33 @@ Deliberate trade-offs made for the time budget, in rough order of importance:
 * **`SimpleWorker` (no fork per job)** so the loaded model is reused between jobs. The cost: RQ
   cannot hard-kill a job stuck inside native code; the media-duration cap and the container
   restart policy are the backstop.
-* **SQLite** on a shared Docker volume (WAL mode) for simplicity. Use a named volume, not a bind
-  mount. For production use Postgres; the SQLAlchemy models are portable, but I have not run
-  them against anything other than SQLite.
-* **Schema via `create_all`**, no migrations (Alembic would be the next step). `create_all` does
-  not alter existing tables, so after pulling a change that adds columns, reset the dev data with
+* **Postgres with default local credentials** (`transcriber`/`transcriber`), reachable only from
+  inside the compose network. The test suite runs against both SQLite and Postgres, so the
+  models and queries are verified on each.
+* **Schema via `create_all`**, no migrations (Alembic would be the next step). `create_all` is
+  guarded by a Postgres advisory lock, because the API and worker both run it at startup (without
+  the lock, concurrent boots fail with a `UniqueViolation`; there is a test for it). It does not
+  alter existing tables, so after pulling a change that adds columns, reset the dev data with
   `docker compose down -v`.
-* **Uploads on local disk**, never expired. Production: object storage plus a retention policy.
+* **Uploads on local disk.** The original is deleted as soon as its transcript is saved
+  (everything afterwards, view/.txt/.srt, comes from the database, and a retry needs the file only
+  until the job succeeds). Uploads of **failed** jobs are kept for inspection until the row is
+  deleted, and there is no retention sweep. Consequence: no "re-transcribe with another language"
+  without re-uploading. Production: object storage plus a retention policy.
 * **Content validation happens in the worker.** The API only checks extension and size, so a
   renamed text file is accepted and then shows up as `failed: not a valid audio/video file`.
-* **Starlette spools uploads to a temp file before the handler runs.** The early `Content-Length`
-  check bounds this, but requests without `Content-Length` (chunked) rely on the proxy's limit
-  (nginx `client_max_body_size`).
+* **Uploads are written to disk twice.** Starlette's multipart parser spools the file to an
+  anonymous temp file (in the API container's `/tmp`) before our handler runs; the storage layer
+  then copies it, in 1 MiB chunks and enforcing the size limit, to the data volume. Memory stays
+  flat (measured ~85 MB on a ~500 MB upload), but each upload briefly needs 2x its size on disk.
+  The early `Content-Length` check rejects oversized requests before any of this starts;
+  requests without `Content-Length` (chunked) rely on the proxy's limit (nginx
+  `client_max_body_size`). In production a presigned upload straight to object storage removes
+  both copies from the API.
+* **Limits are conservative defaults** (250 MiB upload, 1 hour of audio). Upload size and media
+  duration are separate: duration decides memory and time, size decides disk and upload time. I
+  measured the API upload path near 500 MiB and a worker run on a 2.9 h file, but not a large
+  real-speech file through the full Docker stack, so larger limits are untested there.
 * **Table is not paginated in the UI** (it loads the 200 newest); the API supports `limit/offset`.
 * **28 languages offered** (a curated subset of Whisper's ~99) to keep the dropdown usable. The
   model size matters a lot: `small` is fine for major languages, weak for rare ones.

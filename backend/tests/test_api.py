@@ -284,3 +284,53 @@ class TestLiveUpdates:
         created = upload(client).json()
 
         assert created["updated_at"] >= created["created_at"]
+
+
+class TestErrorContract:
+    """Every error, including ones raised by the framework itself, uses the same JSON shape."""
+
+    def test_unknown_route(self, client):
+        response = client.get("/api/does-not-exist")
+
+        assert response.status_code == 404
+        error = response.json()["error"]
+        assert error["code"] == "not_found"
+        assert error["request_id"] == response.headers["X-Request-ID"]
+
+    def test_wrong_method_keeps_the_allow_header(self, client):
+        response = client.put("/api/transcriptions")
+
+        assert response.status_code == 405
+        assert response.json()["error"]["code"] == "method_not_allowed"
+        assert "POST" in response.headers["allow"]
+
+    def test_unreadable_upload_body_explains_the_likely_causes(self, client):
+        # FastAPI raises exactly this when the multipart body cannot be parsed, which is what
+        # happens if the disk fills up while the upload is being spooled.
+        from fastapi import HTTPException
+
+        @client.app.get("/api/_test/unreadable-body")
+        def unreadable() -> None:
+            raise HTTPException(status_code=400, detail="There was an error parsing the body")
+
+        response = client.get("/api/_test/unreadable-body")
+
+        assert response.status_code == 400
+        error = response.json()["error"]
+        assert error["code"] == "bad_request"
+        assert "out of disk space" in error["message"]
+        assert "detail" not in response.json()
+
+
+def test_deleting_a_completed_transcription_works_after_the_worker_removed_the_original(
+    client, db, settings
+):
+    created = upload(client).json()
+    for leftover in uploaded_files(client, settings):
+        leftover.unlink()  # the worker deletes the upload once the transcript is saved
+    mark_completed(db, created["id"], "hi", [Segment(start=0, end=1, text="hi")])
+
+    response = client.delete(f"/api/transcriptions/{created['id']}")
+
+    assert response.status_code == 204
+    assert client.get(f"/api/transcriptions/{created['id']}").status_code == 404

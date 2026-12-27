@@ -1,6 +1,5 @@
 """SQLAlchemy engine/session management shared by the API and the worker."""
 
-import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
@@ -8,7 +7,8 @@ from typing import Any
 from sqlalchemy import Engine, create_engine, event, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
-logger = logging.getLogger(__name__)
+# Arbitrary constant shared by every process that creates the schema (pg_advisory_xact_lock).
+_SCHEMA_LOCK_ID = 7_190_221
 
 
 class Base(DeclarativeBase):
@@ -29,10 +29,23 @@ class Database:
         self._session_factory = sessionmaker(self.engine, expire_on_commit=False)
 
     def create_all(self) -> None:
-        """Create tables if missing. (Shortcut: a real deployment would use Alembic migrations.)"""
+        """Create tables if missing. (Shortcut: a real deployment would use Alembic migrations.)
+
+        The API and the worker both call this at startup, usually at the same moment. SQLite's
+        file lock happened to serialise them; on Postgres two concurrent ``CREATE TABLE``s can
+        make one of them fail, so we take an advisory lock first. It is transaction-scoped:
+        released automatically on commit or rollback, even if this process dies.
+        """
         from app import models  # noqa: F401  # registers the tables on Base.metadata
 
-        Base.metadata.create_all(self.engine)
+        if self.engine.dialect.name == "postgresql":
+            with self.engine.begin() as connection:
+                connection.execute(
+                    text("SELECT pg_advisory_xact_lock(:lock_id)"), {"lock_id": _SCHEMA_LOCK_ID}
+                )
+                Base.metadata.create_all(connection)
+        else:
+            Base.metadata.create_all(self.engine)
 
     @contextmanager
     def session(self) -> Iterator[Session]:

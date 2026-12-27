@@ -18,6 +18,16 @@ logger = logging.getLogger(__name__)
 
 _STDERR_TAIL_CHARS = 2000
 
+# ffmpeg messages that mean the machine is the problem, not the media (disk full, memory).
+_ENVIRONMENTAL_MARKERS = ("no space left on device", "cannot allocate memory", "out of memory")
+
+
+class MediaToolError(RuntimeError):
+    """ffmpeg failed for a reason unrelated to the file (disk full, killed, out of memory).
+
+    Deliberately *not* an InvalidMediaError: the processor treats it as transient and retries.
+    """
+
 
 @dataclass(frozen=True)
 class MediaInfo:
@@ -78,6 +88,13 @@ class FfmpegMediaTools:
             ]
         )  # fmt: skip
         if result.returncode != 0:
+            if _is_environmental(result):
+                # Not the file's fault, so do not blame it: raising a plain error makes the
+                # job transient (retried with backoff) instead of permanently failed.
+                logger.error(
+                    "ffmpeg failed for a non-file reason", extra={"stderr": _tail(result.stderr)}
+                )
+                raise MediaToolError(f"ffmpeg failed: {_tail(result.stderr).strip()[-300:]}")
             logger.warning("ffmpeg could not decode file", extra={"stderr": _tail(result.stderr)})
             raise InvalidMediaError("The audio could not be decoded.")
 
@@ -91,6 +108,14 @@ class FfmpegMediaTools:
             logger.error("%s timed out", command[0], extra={"timeout_seconds": self._timeout})
             raise  # transient: lets the job retry
         # FileNotFoundError (binary missing) also propagates: a deployment problem, not a bad file.
+
+
+def _is_environmental(result: subprocess.CompletedProcess[str]) -> bool:
+    """A negative return code means the process was killed by a signal (e.g. the OOM killer)."""
+    if result.returncode < 0:
+        return True
+    stderr = result.stderr.lower()
+    return any(marker in stderr for marker in _ENVIRONMENTAL_MARKERS)
 
 
 def _tail(text: str) -> str:
